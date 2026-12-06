@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: loom-fabric-storefront
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: LOOM_STOREFRONT_DB
+        value: /tmp/storefront.db
+      - key: LOOM_CACHE_DIR
+        value: /tmp/loom-storefront-cache
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
+        sync: false
+      - key: LOOM_LICENSE_PRIVATE_KEY_B64
+        sync: false

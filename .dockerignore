@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+data/
+tests/
+__pycache__/
+*.pyc
+*.pyo
+*.pem
+*.lic
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+.venv/
+*.egg-info/

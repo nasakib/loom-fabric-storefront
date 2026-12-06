@@ -94,10 +94,93 @@ def test_health_and_html_pages(tmp_path: Path, monkeypatch):
     h = client.get("/health")
     assert h.status_code == 200
     assert h.json()["status"] == "ONLINE"
+    assert h.json()["version"] == "2.0.0"
     assert h.json()["signing_key_present"] is True
     assert client.get("/api/tiers").status_code == 200
-    assert "Cash App Pay" in client.get("/").text
+
+    home_html = client.get("/", headers={"host": "loom.example.com", "x-forwarded-proto": "https"}).text
+    assert "Cash App Pay" in home_html
+    assert "https://loom.example.com/og-card.png" in home_html
+    assert "/api/demo/scrub" in home_html
+    assert "/api/download/community.zip" in home_html
     assert "/api/orders/" in client.get("/success").text
+
+
+def test_interactive_demo_and_community_download_and_pwa_assets(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOOM_STOREFRONT_DB", str(tmp_path / "demo.db"))
+    _configure_signing_and_repo(tmp_path, monkeypatch)
+    client = TestClient(app)
+
+    # 1. Privacy Airlock Demo (SSN + Luhn card + API key + MRN scrubbed, SHA-256 receipt returned)
+    fake_api_key = "sk_" + "live_51DemoSecretKey00001"
+    scrub_resp = client.post(
+        "/api/demo/scrub",
+        json={
+            "policy": "hipaa",
+            "text": f"Patient MRN-771203 SSN 123-45-6789 card 4111 1111 1111 1111 key {fake_api_key} test@acme.com",
+        },
+    )
+    assert scrub_resp.status_code == 200
+    scrub_data = scrub_resp.json()
+    assert scrub_data["redaction_count"] >= 4
+    assert "123-45-6789" not in scrub_data["redacted_text"]
+    assert "4111 1111 1111 1111" not in scrub_data["redacted_text"]
+    assert fake_api_key not in scrub_data["redacted_text"]
+    assert "<VAULT_SSN_1>" in scrub_data["redacted_text"]
+    assert len(scrub_data["audit_sha256"]) == 64
+    assert scrub_data["zero_data_retained"] is True
+
+    # 2. Game-Mode Autopilot Simulator (gaming offloads cleanly, idle stays local)
+    sim_game = client.post(
+        "/api/demo/simulate-route",
+        json={"scenario": "cyberpunk_gaming", "routing_mode": "auto", "workload": "chat_7b"},
+    )
+    assert sim_game.status_code == 200
+    assert sim_game.json()["offloaded"] is True
+    assert "0 FPS drop" in sim_game.json()["fps_impact"]
+
+    sim_idle = client.post(
+        "/api/demo/simulate-route",
+        json={"scenario": "desktop_idle", "routing_mode": "auto", "workload": "chat_7b"},
+    )
+    assert sim_idle.status_code == 200
+    assert sim_idle.json()["offloaded"] is False
+
+    # 3. Free Community Edition ZIP Download (clean repo, QUICKSTART.txt, zero .lic/.pem/.env/.db)
+    dl = client.get("/api/download/community.zip")
+    assert dl.status_code == 200
+    assert dl.headers["content-type"].startswith("application/zip")
+    with zipfile.ZipFile(io.BytesIO(dl.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "loom-fabric-enterprise/QUICKSTART.txt" in names
+        assert "loom-fabric-enterprise/install.ps1" in names
+        assert "loom-fabric-enterprise/loom_enterprise/gateway/app.py" in names
+        for name in names:
+            assert not name.endswith(".lic")
+            assert not name.endswith(".pem")
+            assert not name.endswith(".db")
+            assert "/.git/" not in name
+            assert "/.env" not in name
+
+    # 4. PNG OpenGraph Card + PWA icons + Manifest + Service Worker + SEO
+    og = client.get("/og-card.png")
+    assert og.status_code == 200
+    assert og.headers["content-type"] == "image/png"
+    assert og.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    for icon_path in ("/icon-192.png", "/icon-512.png"):
+        ir = client.get(icon_path)
+        assert ir.status_code == 200
+        assert ir.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    assert client.get("/icon.svg").status_code == 200
+    mf = client.get("/manifest.webmanifest", headers={"host": "loom.example.com", "x-forwarded-proto": "https"})
+    assert mf.status_code == 200
+    assert mf.json()["short_name"] == "Loom Fabric"
+    assert mf.json()["start_url"] == "https://loom.example.com/"
+    assert "CACHE_NAME" in client.get("/sw.js").text
+    assert "Allow: /" in client.get("/robots.txt").text
+    assert "<urlset" in client.get("/sitemap.xml").text
 
 
 def test_cashapp_checkout_webhook_ed25519_refund_lifecycle(tmp_path: Path, monkeypatch):
