@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+*.lic
+*.pem
+__pycache__/
+.pytest_cache/
+.venv/
+*.egg-info/

@@ -1,0 +1,275 @@
+"""End-to-end verification suite for loom-fabric-storefront (Cash App Pay + Stripe + Ed25519)."""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import io
+import json
+import sys
+import time
+from pathlib import Path
+import zipfile
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+ENTERPRISE_SIBLING = ROOT.parent / "loom-fabric-enterprise"
+sys.path.insert(0, str(ROOT))
+
+from storefront import stripe_api  # noqa: E402
+from storefront.app import app  # noqa: E402
+from storefront.licensing import resolve_private_key_path  # noqa: E402
+
+EMBEDDED_ENTERPRISE_PUB_B64 = "hLhvPayNCqP4tL7o7pxUr/zxeXkdytAAAEAnxdYDrgI="
+
+
+def _sign_stripe_event(payload_bytes: bytes, secret: str, ts: int | None = None) -> str:
+    timestamp = int(time.time()) if ts is None else int(ts)
+    signed = f"{timestamp}.".encode("utf-8") + payload_bytes
+    sig = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return f"t={timestamp},v1={sig}"
+
+
+def _verify_lic_offline(lic_doc: dict, pub_b64: str, expected_feature: str) -> dict:
+    payload = lic_doc["payload"]
+    sig = base64.b64decode(lic_doc["signature"])
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64)).verify(sig, canonical)
+    exp = dt.datetime.fromisoformat(payload["expires_at"])
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=dt.timezone.utc)
+    assert dt.datetime.now(dt.timezone.utc) < exp
+    assert expected_feature in set(payload["features"])
+    return payload
+
+
+def _configure_signing_and_repo(tmp_path: Path, monkeypatch) -> str:
+    enclave_pem = resolve_private_key_path()
+    if enclave_pem.exists():
+        pub_b64 = EMBEDDED_ENTERPRISE_PUB_B64
+    else:
+        # CI / clean-host fallback: ephemeral Ed25519 keypair in tmp_path
+        priv = Ed25519PrivateKey.generate()
+        pem_path = tmp_path / "ephemeral_signer.pem"
+        pem_path.write_bytes(
+            priv.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+        monkeypatch.setenv("LOOM_LICENSE_PRIVATE_KEY", str(pem_path))
+        pub_b64 = base64.b64encode(
+            priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode("ascii")
+
+    if (ENTERPRISE_SIBLING / "loom_enterprise" / "gateway" / "app.py").exists():
+        monkeypatch.setenv("LOOM_ENTERPRISE_REPO_DIR", str(ENTERPRISE_SIBLING))
+    else:
+        mock_repo = tmp_path / "loom-fabric-enterprise"
+        (mock_repo / "loom_enterprise" / "gateway").mkdir(parents=True, exist_ok=True)
+        (mock_repo / "loom_enterprise" / "gateway" / "app.py").write_text("app = None\n", encoding="utf-8")
+        (mock_repo / "install.ps1").write_text("# installer\n", encoding="utf-8")
+        (mock_repo / "install.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        monkeypatch.setenv("LOOM_ENTERPRISE_REPO_DIR", str(mock_repo))
+
+    return pub_b64
+
+
+def test_health_and_html_pages(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOOM_STOREFRONT_DB", str(tmp_path / "health.db"))
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
+    _configure_signing_and_repo(tmp_path, monkeypatch)
+
+    client = TestClient(app)
+    h = client.get("/health")
+    assert h.status_code == 200
+    assert h.json()["status"] == "ONLINE"
+    assert h.json()["signing_key_present"] is True
+    assert client.get("/api/tiers").status_code == 200
+    assert "Cash App Pay" in client.get("/").text
+    assert "/api/orders/" in client.get("/success").text
+
+
+def test_cashapp_checkout_webhook_ed25519_refund_lifecycle(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOOM_STOREFRONT_DB", str(tmp_path / "e2e.db"))
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_mock_key")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test_secret_123")
+    pub_b64 = _configure_signing_and_repo(tmp_path, monkeypatch)
+
+    captured_session_req = {}
+
+    def _mock_stripe_post(url: str, data=None, headers=None, timeout=15.0):
+        captured_session_req["url"] = url
+        captured_session_req["data"] = data
+        captured_session_req["headers"] = headers
+
+        class _Resp:
+            def raise_for_status(self_inner):
+                return None
+
+            def json(self_inner):
+                return {
+                    "id": "cs_test_cashapp_001",
+                    "url": "https://checkout.stripe.com/c/pay/cs_test_cashapp_001",
+                }
+
+        return _Resp()
+
+    monkeypatch.setattr(stripe_api.httpx, "post", _mock_stripe_post)
+    client = TestClient(app)
+
+    # 1. Start Checkout (Cash App Pay + Card + invoice creation)
+    r_chk = client.post(
+        "/api/checkout",
+        json={"tier_id": "enterprise_airgapped", "org": "Acme BioHealth", "email": "ops@acme.test"},
+    )
+    assert r_chk.status_code == 200
+    order_id = r_chk.json()["order_id"]
+    assert captured_session_req["data"]["payment_method_types[0]"] == "cashapp"
+    assert captured_session_req["data"]["payment_method_types[1]"] == "card"
+    assert captured_session_req["data"]["invoice_creation[enabled]"] == "true"
+
+    token = captured_session_req["data"]["success_url"].split("token=", 1)[1]
+    assert client.get(f"/api/download/{order_id}/license.lic", params={"token": token}).status_code == 402
+    assert client.get(f"/api/download/{order_id}/license.lic", params={"token": "bad-token"}).status_code == 403
+
+    # 2. Signed Stripe webhook fulfills order and mints Ed25519 .lic key
+    event = {
+        "id": "evt_cashapp_001",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "id": "cs_test_cashapp_001",
+                "client_reference_id": order_id,
+                "payment_intent": "pi_cashapp_001",
+                "payment_status": "paid",
+                "amount_total": 1500000,
+                "metadata": {"orderId": order_id, "tierId": "enterprise_airgapped"},
+            }
+        },
+    }
+    raw_event = json.dumps(event).encode("utf-8")
+    sig = _sign_stripe_event(raw_event, "whsec_test_secret_123")
+    r_wh = client.post("/webhooks/stripe", content=raw_event, headers={"Stripe-Signature": sig})
+    assert r_wh.status_code == 200
+    assert r_wh.json()["fulfilled"] is True
+
+    # 3. Duplicate webhook idempotency
+    r_dup = client.post("/webhooks/stripe", content=raw_event, headers={"Stripe-Signature": sig})
+    assert r_dup.status_code == 200
+    assert r_dup.json()["already_processed"] is True
+
+    # 4. Downloaded .lic verifies offline against public key
+    r_lic = client.get(f"/api/download/{order_id}/license.lic", params={"token": token})
+    assert r_lic.status_code == 200
+    verified = _verify_lic_offline(r_lic.json(), pub_b64, "enterprise_compliance")
+    assert verified["org"] == "Acme BioHealth"
+
+    # 5. Clean software + key bundle ZIP check
+    r_zip = client.get(f"/api/download/{order_id}/bundle.zip", params={"token": token})
+    assert r_zip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "loom-fabric-enterprise/license.lic" in names
+        assert "loom-fabric-enterprise/ACTIVATE_AND_RUN.ps1" in names
+        assert "loom-fabric-enterprise/ACTIVATE_AND_RUN.sh" in names
+        assert "loom-fabric-enterprise/install.ps1" in names
+        assert "loom-fabric-enterprise/loom_enterprise/gateway/app.py" in names
+        for name in names:
+            assert "/.git/" not in name
+            assert "/.venv/" not in name
+            assert not name.endswith(".pem")
+            assert not name.endswith(".db")
+            assert "/.env" not in name
+
+    # 6. charge.refunded webhook revokes future downloads (HTTP 402)
+    refund_ev = json.dumps(
+        {
+            "id": "evt_refund_001",
+            "type": "charge.refunded",
+            "data": {"object": {"id": "ch_1", "payment_intent": "pi_cashapp_001"}},
+        }
+    ).encode("utf-8")
+    r_ref = client.post(
+        "/webhooks/stripe",
+        content=refund_ev,
+        headers={"Stripe-Signature": _sign_stripe_event(refund_ev, "whsec_test_secret_123")},
+    )
+    assert r_ref.status_code == 200
+    assert r_ref.json()["status"] == "refunded"
+    assert client.get(f"/api/download/{order_id}/license.lic", params={"token": token}).status_code == 402
+
+
+def test_security_and_failed_payment_handling(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOOM_STOREFRONT_DB", str(tmp_path / "sec.db"))
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_mock_key")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test_secret_123")
+    _configure_signing_and_repo(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(
+        stripe_api.httpx,
+        "post",
+        lambda url, data=None, headers=None, timeout=15.0: type(
+            "_R",
+            (),
+            {"raise_for_status": lambda s: None, "json": lambda s: {"id": "cs_sec_1", "url": "https://checkout.stripe.com/s"}},
+        )(),
+    )
+
+    client = TestClient(app)
+    r_chk = client.post(
+        "/api/checkout",
+        json={"tier_id": "team_pro_monthly", "org": "Security Corp", "email": "sec@test.com"},
+    )
+    order_id = r_chk.json()["order_id"]
+
+    # Bad signature & stale timestamp rejected
+    bad_ev = json.dumps({"id": "evt_bad", "type": "checkout.session.completed"}).encode("utf-8")
+    assert client.post("/webhooks/stripe", content=bad_ev, headers={"Stripe-Signature": "t=9999999999,v1=deadbeef"}).status_code == 400
+    stale_sig = _sign_stripe_event(bad_ev, "whsec_test_secret_123", ts=int(time.time()) - 900)
+    assert client.post("/webhooks/stripe", content=bad_ev, headers={"Stripe-Signature": stale_sig}).status_code == 400
+
+    # Underpaid webhook rejected
+    underpaid = json.dumps(
+        {
+            "id": "evt_under_1",
+            "type": "checkout.session.completed",
+            "data": {"object": {"id": "cs_sec_1", "client_reference_id": order_id, "payment_status": "paid", "amount_total": 100}},
+        }
+    ).encode("utf-8")
+    assert client.post(
+        "/webhooks/stripe",
+        content=underpaid,
+        headers={"Stripe-Signature": _sign_stripe_event(underpaid, "whsec_test_secret_123")},
+    ).status_code == 400
+
+    # Async payment failure marks order failed cleanly
+    failed = json.dumps(
+        {
+            "id": "evt_fail_1",
+            "type": "checkout.session.async_payment_failed",
+            "data": {"object": {"id": "cs_sec_1", "client_reference_id": order_id}},
+        }
+    ).encode("utf-8")
+    r_fail = client.post(
+        "/webhooks/stripe",
+        content=failed,
+        headers={"Stripe-Signature": _sign_stripe_event(failed, "whsec_test_secret_123")},
+    )
+    assert r_fail.status_code == 200
+    assert r_fail.json()["status"] == "failed"
+
+    # Spotlight-compatible raw HMAC webhook helper check
+    raw_sig = hmac.new(b"sec", b"hello", hashlib.sha256).hexdigest()
+    assert stripe_api.verify_generic_webhook_signature(b"hello", raw_sig, "sec") is True
+    assert stripe_api.verify_generic_webhook_signature(b"hello", "wrong", "sec") is False
