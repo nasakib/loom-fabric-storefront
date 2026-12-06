@@ -38,9 +38,18 @@ def create_checkout_session(
     customer_email: str,
     success_url: str,
     cancel_url: str,
+    final_amount_cents: int | None = None,
+    discount_code: str = "",
+    discount_cents: int = 0,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
     """Create a Stripe Checkout Session supporting Cash App Pay + Card with invoice creation."""
+    unit_amount = int(final_amount_cents if final_amount_cents is not None else tier["amount_cents"])
+    clean_code = discount_code.strip().upper()
+    product_name = f"Loom Fabric Enterprise — {tier['name']}"
+    if clean_code:
+        product_name += f" (Promo: {clean_code})"
+
     form: Dict[str, str] = {
         "mode": "payment",
         "payment_method_types[0]": "cashapp",
@@ -50,8 +59,8 @@ def create_checkout_session(
         "client_reference_id": order_id,
         "line_items[0][quantity]": "1",
         "line_items[0][price_data][currency]": str(tier["currency"]),
-        "line_items[0][price_data][unit_amount]": str(int(tier["amount_cents"])),
-        "line_items[0][price_data][product_data][name]": f"Loom Fabric Enterprise — {tier['name']}",
+        "line_items[0][price_data][unit_amount]": str(unit_amount),
+        "line_items[0][price_data][product_data][name]": product_name,
         "line_items[0][price_data][product_data][description]": str(tier["summary"]),
         "metadata[orderId]": order_id,
         "metadata[tierId]": str(tier["tier_id"]),
@@ -61,6 +70,11 @@ def create_checkout_session(
         "success_url": success_url,
         "cancel_url": cancel_url,
     }
+    if clean_code:
+        form["metadata[discountCode]"] = clean_code
+        form["metadata[discountCents]"] = str(int(discount_cents))
+    else:
+        form["allow_promotion_codes"] = "true"
     resp = httpx.post(
         f"{STRIPE_API_BASE}/checkout/sessions",
         data=form,

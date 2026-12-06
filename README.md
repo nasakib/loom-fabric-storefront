@@ -1,26 +1,22 @@
-# Loom Fabric Storefront
+# Loom Fabric Storefront (`v2.1.0`)
 
-**Automated Cash App Pay & Card Checkout → Instant Offline Ed25519 `.lic` License & Software Bundle Fulfillment.**
+**Public Web App, Interactive Sandboxes, Discount / 100%-Off VIP License Codes & Cash App Pay / Card Storefront.**
 
-Modeled directly on the Stripe API architecture in `spotlight-local` (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY`, `NEXT_PUBLIC_URL`, invoice creation, idempotent SQLite WAL fulfillment, and automatic refund/failure revocation) — upgraded with `payment_method_types: ["cashapp", "card"]` and Ed25519 key minting for [nasakib/loom-fabric-enterprise](https://github.com/nasakib/loom-fabric-enterprise).
+- **Free Community Edition**: `GET /api/download/community.zip` streams a clean, zero-card evaluation bundle with quickstart launchers.
+- **Interactive Demos**: `/api/demo/scrub` (Privacy Airlock PII/PCI/HIPAA redactor) and `/api/demo/simulate-route` (Game-Mode Autopilot simulator).
+- **Discount Codes & 100%-Off VIP Keys**: Manage codes at `/admin` (authenticated with `X-Admin-Key: $LOOM_ADMIN_KEY`), share `?code=YOURCODE#pricing` URLs, and let recipients redeem 100%-off codes directly into offline-verified Ed25519 `.lic` keys with zero card required.
+- **Cash App Pay & Card Checkout**: Stripe API checkout (`payment_method_types: ["cashapp", "card"]`), idempotent SQLite WAL webhook verification, and refund revocation.
 
-## Quickstart
+## Local Quickstart
 
 ```bash
 pip install -e ".[dev]"
 cp .env.example .env
-# Edit .env with your live/sandbox Stripe keys
 uvicorn storefront.app:app --host 0.0.0.0 --port 8090
 ```
 
-Or on Windows:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\run_storefront.ps1
-```
-
-Open `http://127.0.0.1:8090/` for checkout or follow [GO_LIVE_CHECKLIST.md](GO_LIVE_CHECKLIST.md) to connect live Cash App Pay webhooks.
-
 ## Tests
+
 ```bash
 pytest tests/test_storefront_e2e.py -v
 ```

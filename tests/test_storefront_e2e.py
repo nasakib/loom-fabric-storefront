@@ -94,7 +94,7 @@ def test_health_and_html_pages(tmp_path: Path, monkeypatch):
     h = client.get("/health")
     assert h.status_code == 200
     assert h.json()["status"] == "ONLINE"
-    assert h.json()["version"] == "2.0.0"
+    assert h.json()["version"] == "2.1.0"
     assert h.json()["signing_key_present"] is True
     assert client.get("/api/tiers").status_code == 200
 
@@ -103,7 +103,9 @@ def test_health_and_html_pages(tmp_path: Path, monkeypatch):
     assert "https://loom.example.com/og-card.png" in home_html
     assert "/api/demo/scrub" in home_html
     assert "/api/download/community.zip" in home_html
+    assert "/api/discounts/validate" in home_html
     assert "/api/orders/" in client.get("/success").text
+    assert "/api/admin/codes" in client.get("/admin").text
 
 
 def test_interactive_demo_and_community_download_and_pwa_assets(tmp_path: Path, monkeypatch):
@@ -356,3 +358,154 @@ def test_security_and_failed_payment_handling(tmp_path: Path, monkeypatch):
     raw_sig = hmac.new(b"sec", b"hello", hashlib.sha256).hexdigest()
     assert stripe_api.verify_generic_webhook_signature(b"hello", raw_sig, "sec") is True
     assert stripe_api.verify_generic_webhook_signature(b"hello", "wrong", "sec") is False
+
+
+def test_discount_codes_comp_key_and_partial_stripe_discount(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOOM_STOREFRONT_DB", str(tmp_path / "discounts.db"))
+    monkeypatch.setenv("LOOM_ADMIN_KEY", "adm_test_secret_987654")
+    monkeypatch.setenv(
+        "LOOM_DISCOUNT_CODES_JSON",
+        json.dumps([{"code": "SEED20", "percent_off": 20, "note": "Seeded from env"}]),
+    )
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("STRIPE_WEBHOOK_SECRET", raising=False)
+    pub_b64 = _configure_signing_and_repo(tmp_path, monkeypatch)
+
+    client = TestClient(app)
+
+    # 1. Admin auth enforcement
+    assert client.get("/api/admin/codes").status_code == 403
+    assert client.get("/api/admin/codes", headers={"X-Admin-Key": "wrong"}).status_code == 403
+    seeded_list = client.get("/api/admin/codes", headers={"X-Admin-Key": "adm_test_secret_987654"})
+    assert seeded_list.status_code == 200
+    assert any(c["code"] == "SEED20" for c in seeded_list.json()["codes"])
+
+    # 2. Create single-use 100%-off VIP invite code
+    r_create = client.post(
+        "/api/admin/codes",
+        headers={"X-Admin-Key": "adm_test_secret_987654"},
+        json={"code": "VIP100", "percent_off": 100, "max_uses": 1, "note": "VIP tester"},
+    )
+    assert r_create.status_code == 200
+    assert "code=VIP100" in r_create.json()["share_url"]
+
+    # 3. Validate VIP100 ($0.00 due)
+    r_val = client.post(
+        "/api/discounts/validate",
+        json={"code": "vip100", "tier_id": "team_pro_monthly"},
+    )
+    assert r_val.status_code == 200
+    assert r_val.json()["is_free"] is True
+    assert r_val.json()["final_cents"] == 0
+    assert r_val.json()["discount_cents"] == 49900
+
+    # 4. Redeem 100%-off VIP100 WITHOUT STRIPE_SECRET_KEY configured
+    r_comp = client.post(
+        "/api/checkout",
+        json={
+            "tier_id": "team_pro_monthly",
+            "org": "Player Two Labs",
+            "email": "vip@playertwo.test",
+            "discount_code": "VIP100",
+        },
+    )
+    assert r_comp.status_code == 200
+    comp_data = r_comp.json()
+    assert comp_data["comp_redeemed"] is True
+    assert comp_data["amount_cents"] == 0
+    order_id = comp_data["order_id"]
+    token = comp_data["checkout_url"].split("token=", 1)[1]
+
+    # Signed offline Ed25519 .lic & clean bundle ZIP immediately downloadable
+    r_lic = client.get(f"/api/download/{order_id}/license.lic", params={"token": token})
+    assert r_lic.status_code == 200
+    verified = _verify_lic_offline(r_lic.json(), pub_b64, "cluster_mesh")
+    assert verified["org"] == "Player Two Labs"
+    assert verified["tier"] == "pro"
+    r_zip = client.get(f"/api/download/{order_id}/bundle.zip", params={"token": token})
+    assert r_zip.status_code == 200
+
+    # Second redemption of single-use VIP100 must fail (400 exhausted)
+    r_comp_2 = client.post(
+        "/api/checkout",
+        json={
+            "tier_id": "team_pro_monthly",
+            "org": "Second Try",
+            "email": "second@test.com",
+            "discount_code": "VIP100",
+        },
+    )
+    assert r_comp_2.status_code == 400
+
+    # 5. Tier-restricted partial discount (50% off team_pro_monthly -> $249.50)
+    assert client.post(
+        "/api/admin/codes",
+        headers={"X-Admin-Key": "adm_test_secret_987654"},
+        json={"code": "HALF50", "percent_off": 50, "allowed_tiers": ["team_pro_monthly"], "max_uses": 5},
+    ).status_code == 200
+
+    assert client.post(
+        "/api/discounts/validate",
+        json={"code": "HALF50", "tier_id": "enterprise_airgapped"},
+    ).status_code == 400
+
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_mock_key")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test_secret_123")
+    captured = {}
+
+    def _mock_post(url: str, data=None, headers=None, timeout=15.0):
+        captured["data"] = data
+        return type(
+            "_R",
+            (),
+            {"raise_for_status": lambda s: None, "json": lambda s: {"id": "cs_half_1", "url": "https://checkout.stripe.com/half"}},
+        )()
+
+    monkeypatch.setattr(stripe_api.httpx, "post", _mock_post)
+    r_half = client.post(
+        "/api/checkout",
+        json={
+            "tier_id": "team_pro_monthly",
+            "org": "Discounted Co",
+            "email": "ops@discounted.test",
+            "discount_code": "HALF50",
+        },
+    )
+    assert r_half.status_code == 200
+    assert r_half.json()["comp_redeemed"] is False
+    assert r_half.json()["amount_cents"] == 24950
+    assert captured["data"]["line_items[0][price_data][unit_amount]"] == "24950"
+    assert captured["data"]["metadata[discountCode]"] == "HALF50"
+
+    # Webhook fulfillment increments uses_count for HALF50
+    half_order_id = r_half.json()["order_id"]
+    ev = json.dumps(
+        {
+            "id": "evt_half_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_half_1",
+                    "client_reference_id": half_order_id,
+                    "payment_intent": "pi_half_1",
+                    "payment_status": "paid",
+                    "amount_total": 24950,
+                }
+            },
+        }
+    ).encode("utf-8")
+    assert client.post(
+        "/webhooks/stripe",
+        content=ev,
+        headers={"Stripe-Signature": _sign_stripe_event(ev, "whsec_test_secret_123")},
+    ).status_code == 200
+
+    codes_after = client.get("/api/admin/codes", headers={"X-Admin-Key": "adm_test_secret_987654"}).json()["codes"]
+    half_rec = next(c for c in codes_after if c["code"] == "HALF50")
+    assert half_rec["uses_count"] == 1
+
+    # 6. Deactivate HALF50 -> immediate rejection
+    r_deact = client.post("/api/admin/codes/HALF50/deactivate", headers={"X-Admin-Key": "adm_test_secret_987654"})
+    assert r_deact.status_code == 200
+    assert r_deact.json()["code_record"]["active"] is False
+    assert client.post("/api/discounts/validate", json={"code": "HALF50", "tier_id": "team_pro_monthly"}).status_code == 400

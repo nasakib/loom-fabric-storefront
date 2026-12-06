@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loom-fabric-storefront"
-version = "2.0.0"
+version = "2.1.0"
 description = "Automated Cash App Pay & Card Stripe Storefront for Loom Fabric Enterprise"
 requires-python = ">=3.11"
 dependencies = [
